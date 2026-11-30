@@ -8,6 +8,7 @@ promote images, shared by every app repo.
 | `docker-ci.yml` | PRs and pushes to `main` | actionlint, hadolint, `compose config`, builds every image, runs `scripts/ci-test.sh` and `scripts/smoke-test.sh` against the built images |
 | `docker-candidate.yml` | `bump` button or `vX.Y.Z-rc.N` tag on main | native amd64/arm64 builds → `ghcr.io/<owner>/<repo>/<name>:vX.Y.Z-rc.N` + provenance attestation → smoke test on every platform against the published images → Trivy → GitHub prerelease with `images.json` (optionally moves a channel tag) |
 | `docker-channel.yml` | manual | points `stg` or `stable` at an already released version (rollback, seeding); verifies release, digests and provenance first |
+| `portainer-rollout.yml` | after docker-channel, on a self-hosted runner inside the stack | pulls `<image>:<tag>`, redeploys the Portainer stack, checks each container runs the registry digest |
 | `docker-promote.yml` | manual (`workflow_dispatch`) | checks the RC (prerelease exists, its run passed, digests unmoved, provenance verifies, version unreleased), then re-tags the **same digests** `vX.Y.Z` (+ `latest` and `stable` if newest) and publishes the stable release with `images.json`. `dry-run` = checks only |
 
 ## Using `docker-ci.yml`
@@ -99,7 +100,7 @@ Run it: Actions → promote → Run workflow (from `main`), or
 | Button (caller) | You choose | What happens |
 |---|---|---|
 | **new release candidate** (`release-candidate.yml` → docker-candidate, `bump`) | patch / minor / major | next version is computed (v1.0.0 → v1.0.1-rc.1, or rc.N+1), tagged on main, built, smoke-tested, scanned → prerelease. Deploys nothing. Pushing a `vX.Y.Z-rc.N` tag still works too. |
-| **deploy stg** (`deploy-stg.yml` → docker-channel, channel `stg`) | version, optional (empty = newest RC) | moves the `stg` tag; stacks following `:stg` (dockyard follower) redeploy within ~2 min. Older version = rollback. |
+| **deploy stg** (`deploy-stg.yml` → docker-channel `stg`, then portainer-rollout) | version, optional (empty = newest RC) | moves the `stg` tag, then the self-hosted runner inside the app's stack pulls and redeploys it immediately. Older version = rollback. |
 | **promote** (`promote.yml` → docker-promote) | candidate, optional (empty = what `stg` runs) | same digests become `vX.Y.Z` + `stable` + `latest`, stable release |
 
 ## Channels (moving tags)
