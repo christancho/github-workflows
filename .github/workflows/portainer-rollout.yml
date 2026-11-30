@@ -1,0 +1,112 @@
+# Reusable rollout: redeploy a Portainer stack right after a channel tag moved.
+# Runs on a SELF-HOSTED runner that lives inside that stack (label input `runner`) and
+# whose container env holds PORTAINER_URL + PORTAINER_API_KEY. Nothing from GitHub secrets.
+#
+#   1. pull every <image>:<tag> through Portainer's Docker API (anonymous for public
+#      images; Portainer's own stack pull sends a stale stored ghcr credential)
+#   2. git/redeploy the stack with pullImage=false (env, git creds, branch kept). Compose
+#      only recreates services whose image changed, so the runner itself isn't restarted.
+#   3. wait for the stack to be active, then check each container runs the registry digest
+#
+# Caller (deploy-stg.yml), after docker-channel moved the tag:
+#   rollout:
+#     needs: deploy
+#     uses: christancho/github-workflows/.github/workflows/portainer-rollout.yml@v1.5.0
+#     with:
+#       runner: deploy-blogforge
+#       stack: blogforge-stg
+#       images: ghcr.io/o/r/api ghcr.io/o/r/web
+#       tag: stg
+#
+# Public repos: set "Require approval for all external contributors" (Settings -> Actions),
+# give the runner its own label, and only call this from workflow_dispatch workflows.
+name: portainer-rollout
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Label of the self-hosted runner inside the stack.
+        type: string
+        required: true
+      stack:
+        description: Portainer stack name.
+        type: string
+        required: true
+      images:
+        description: Space-separated image names (no tag) the stack runs.
+        type: string
+        required: true
+      tag:
+        type: string
+        default: stg
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rollout-${{ inputs.stack }}
+  cancel-in-progress: false
+
+jobs:
+  rollout:
+    runs-on: [self-hosted, "${{ inputs.runner }}"]
+    timeout-minutes: 20
+    steps:
+      - name: Pull and redeploy
+        env:
+          STACK: ${{ inputs.stack }}
+          IMAGES: ${{ inputs.images }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; echo "### FAILED: $*" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [ -n "${PORTAINER_API_KEY:-}" ] || fail "PORTAINER_API_KEY is not set on the runner"
+          P="${PORTAINER_URL:-https://portainer.mtlgoods.com}/api"
+          papi() { curl -sS --fail-with-body -m "${3:-60}" -X "$1" -H "X-API-Key: $PORTAINER_API_KEY" \
+                     -H 'Content-Type: application/json' ${4:+--data "$4"} "$P$2"; }
+
+          stack=$(papi GET /stacks | jq -c --arg n "$STACK" '[.[] | select(.Name == $n)][0] // empty')
+          [ -n "$stack" ] || fail "stack $STACK not found"
+          id=$(jq -r .Id <<<"$stack"); env=$(jq -r .EndpointId <<<"$stack")
+          echo "stack $STACK = $id on endpoint $env"
+
+          registry_digest() { # anonymous HEAD on ghcr.io
+            local repo=${1#ghcr.io/} tok
+            tok=$(curl -sS "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r .token)
+            curl -sSI -H "Authorization: Bearer $tok" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json' \
+              "https://ghcr.io/v2/$repo/manifests/$TAG" | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}'
+          }
+
+          declare -A want
+          for img in $IMAGES; do
+            want[$img]=$(registry_digest "$img")
+            [ -n "${want[$img]}" ] || fail "can't read $img:$TAG from the registry"
+            last=$(papi POST "/endpoints/$env/docker/images/create?fromImage=$img&tag=$TAG" 900 | tail -n1)
+            if jq -e '.error // .message' <<<"$last" >/dev/null 2>&1; then fail "pull $img:$TAG: $last"; fi
+            echo "pulled $img:$TAG (${want[$img]:0:19})"
+          done
+
+          papi PUT "/stacks/$id/git/redeploy?endpointId=$env" 900 '{"pullImage":false,"prune":false}' >/dev/null \
+            || echo "::warning::redeploy call returned an error; checking the stack"
+          for _ in $(seq 1 60); do
+            [ "$(papi GET "/stacks/$id" | jq -r .Status)" = 1 ] && break
+            sleep 5
+          done
+          [ "$(papi GET "/stacks/$id" | jq -r .Status)" = 1 ] || fail "stack $STACK not active after redeploy"
+
+          filter=$(jq -rn --arg p "$STACK" '{label: ["com.docker.compose.project=\($p)"]} | @uri')
+          containers=$(papi GET "/endpoints/$env/docker/containers/json?filters=$filter")
+          for img in $IMAGES; do
+            found=false
+            while read -r cname image_id; do
+              found=true
+              digests=$(papi GET "/endpoints/$env/docker/images/$image_id/json" | jq -r '.RepoDigests[]?')
+              grep -q "${want[$img]}" <<<"$digests" || fail "$cname doesn't run ${want[$img]:0:19}"
+              echo "ok  $cname runs $img:$TAG = ${want[$img]:0:19}"
+              echo "- ✅ \`$cname\` runs \`$img:$TAG\` (${want[$img]:0:19})" >> "$GITHUB_STEP_SUMMARY"
+            done < <(jq -r --arg i "$img:$TAG" '.[] | select(.Image == $i) | "\(.Names[0]|ltrimstr("/")) \(.ImageID)"' <<<"$containers")
+            [ "$found" = true ] || fail "no running container of $STACK uses $img:$TAG"
+          done
+          echo "### \`$STACK\` redeployed on \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
