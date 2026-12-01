@@ -34,6 +34,14 @@ on:
       signer-repo:
         type: string
         default: christancho/github-workflows
+      attest:
+        description: >-
+          Verify build provenance (default). Set false on user-owned PRIVATE repos, where
+          GitHub doesn't offer attestations; the caller's deploy and promote workflows
+          must then pass attest: false too. The other gates (prerelease only after
+          smoke + scan, recorded digests, successful run on the tag commit) still apply.
+        type: boolean
+        default: true
       runner:
         type: string
         default: ubuntu-latest
@@ -79,6 +87,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
           SIGNER: ${{ inputs.signer-repo }}
+          ATTEST: ${{ inputs.attest }}
           ACTOR: ${{ github.actor }}
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -86,6 +95,7 @@ jobs:
           fail() { echo "::error::REFUSED: $*"; echo "### REFUSED: $*" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
           ok() { echo "ok  $*"; echo "- ✅ $*" >> "$GITHUB_STEP_SUMMARY"; }
           echo "## Move \`$CHANNEL\`" >> "$GITHUB_STEP_SUMMARY"
+          [ "$ATTEST" = true ] || echo "- ⚠️ attest: false, provenance not checked (private repo)" >> "$GITHUB_STEP_SUMMARY"
 
           [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ] || fail "run this from $DEFAULT_BRANCH (got $REF)"
           perm=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission)
@@ -114,8 +124,10 @@ jobs:
           while read -r name image digest; do
             got=$(crane digest "$image:$VERSION") || fail "$image:$VERSION not found"
             [ "$got" = "$digest" ] || fail "$image:$VERSION moved: $got, recorded $digest"
-            gh attestation verify "oci://$image@$digest" -R "$REPO" --signer-repo "$SIGNER" >/dev/null \
-              || fail "$name: provenance of $digest doesn't verify"
+            if [ "$ATTEST" = true ]; then
+              gh attestation verify "oci://$image@$digest" -R "$REPO" --signer-repo "$SIGNER" >/dev/null \
+                || fail "$name: provenance of $digest doesn't verify"
+            fi
             before=$(crane digest "$image:$CHANNEL" 2>/dev/null || echo none)
             crane tag "$image@$digest" "$CHANNEL"
             [ "$(crane digest "$image:$CHANNEL")" = "$digest" ] || fail "$image:$CHANNEL didn't move"
