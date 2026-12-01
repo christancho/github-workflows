@@ -116,7 +116,9 @@ jobs:
           version="$target-rc.$(( ${n:-0} + 1 ))"
           gh api "repos/$REPO/git/refs" -f ref="refs/tags/$version" -f sha="$SHA" >/dev/null \
             || fail "could not create tag $version"
-          git fetch -q origin "refs/tags/$version:refs/tags/$version"
+          # Tag locally instead of fetching it back: checkout runs with
+          # persist-credentials: false, so a fetch fails on private repos.
+          git tag "$version" "$SHA"
           echo "tag=$version" >> "$GITHUB_OUTPUT"
           echo "Created $version at $SHA (latest stable: ${latest:-none}, bump: $BUMP)"
           echo "### Release candidate \`$version\` (from ${latest:-nothing}, $BUMP)" >> "$GITHUB_STEP_SUMMARY"
