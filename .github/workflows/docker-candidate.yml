@@ -4,6 +4,7 @@
 #   validate  tag format, tag commit is on main, vX.Y.Z not released yet
 #   build     each image x platform on a NATIVE runner, pushed by digest
 #   merge     one multi-arch tag per image (vX.Y.Z-rc.N) + build provenance attestation
+#             (skipped with attest: false, for user-owned private repos)
 #   smoke     the app's smoke test against the PUBLISHED images, on every platform
 #   scan      Trivy (fails on fixable vulnerabilities at the given severities)
 #   release   GitHub prerelease with images.json (refs + digests + commit) as asset
@@ -38,6 +39,14 @@ on:
         description: JSON list of images (name, context, dockerfile relative to context).
         type: string
         required: true
+      attest:
+        description: >-
+          Sign build provenance (default). Set false on user-owned PRIVATE repos, where
+          GitHub doesn't offer attestations; the caller's deploy and promote workflows
+          must then pass attest: false too. The other gates (prerelease only after
+          smoke + scan, recorded digests, successful run on the tag commit) still apply.
+        type: boolean
+        default: true
       platforms:
         description: JSON list of {platform, runner}. Each platform builds and is smoke-tested on its own native runner.
         type: string
@@ -116,7 +125,9 @@ jobs:
           version="$target-rc.$(( ${n:-0} + 1 ))"
           gh api "repos/$REPO/git/refs" -f ref="refs/tags/$version" -f sha="$SHA" >/dev/null \
             || fail "could not create tag $version"
-          git fetch -q origin "refs/tags/$version:refs/tags/$version"
+          # Tag locally instead of fetching it back: checkout runs with
+          # persist-credentials: false, so a fetch fails on private repos.
+          git tag "$version" "$SHA"
           echo "tag=$version" >> "$GITHUB_OUTPUT"
           echo "Created $version at $SHA (latest stable: ${latest:-none}, bump: $BUMP)"
           echo "### Release candidate \`$version\` (from ${latest:-nothing}, $BUMP)" >> "$GITHUB_STEP_SUMMARY"
@@ -254,6 +265,7 @@ jobs:
           echo "$IMAGE:$VERSION = $digest"
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: inputs.attest
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
