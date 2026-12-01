@@ -8,7 +8,7 @@ promote images, shared by every app repo.
 | `docker-ci.yml` | PRs and pushes to `main` | actionlint, hadolint, `compose config`, builds every image, runs `scripts/ci-test.sh` and `scripts/smoke-test.sh` against the built images |
 | `docker-candidate.yml` | `bump` button or `vX.Y.Z-rc.N` tag on main | native amd64/arm64 builds → `ghcr.io/<owner>/<repo>/<name>:vX.Y.Z-rc.N` + provenance attestation → smoke test on every platform against the published images → Trivy → GitHub prerelease with `images.json` (optionally moves a channel tag) |
 | `docker-channel.yml` | manual | points `stg` or `stable` at an already released version (rollback, seeding); verifies release, digests and provenance first |
-| `portainer-rollout.yml` | after docker-channel, on a self-hosted runner inside the stack | pulls `<image>:<tag>`, redeploys the Portainer stack, checks each container runs the registry digest |
+| `portainer-rollout.yml` | after docker-channel, on a self-hosted runner inside the stack | pulls `<image>:<tag>`, redeploys the Portainer stack, checks each container runs the digest it pulled (private images: Portainer's stored registry credential) |
 | `docker-promote.yml` | manual (`workflow_dispatch`) | checks the RC (prerelease exists, its run passed, digests unmoved, provenance verifies, version unreleased), then re-tags the **same digests** `vX.Y.Z` (+ `latest` and `stable` if newest) and publishes the stable release with `images.json`. `dry-run` = checks only |
 
 ## Using `docker-ci.yml`

@@ -2,11 +2,11 @@
 # Runs on a SELF-HOSTED runner that lives inside that stack (label input `runner`) and
 # whose container env holds PORTAINER_URL + PORTAINER_API_KEY. Nothing from GitHub secrets.
 #
-#   1. pull every <image>:<tag> through Portainer's Docker API (anonymous for public
-#      images; Portainer's own stack pull sends a stale stored ghcr credential)
+#   1. pull every <image>:<tag> through Portainer's Docker API: anonymous first (public
+#      images), then with Portainer's stored registry credential (private images)
 #   2. git/redeploy the stack with pullImage=false (env, git creds, branch kept). Compose
 #      only recreates services whose image changed, so the runner itself isn't restarted.
-#   3. wait for the stack to be active, then check each container runs the registry digest
+#   3. wait for the stack to be active, then check each container runs the digest the pull resolved
 #
 # Caller (deploy-stg.yml), after docker-channel moved the tag:
 #   rollout:
@@ -71,20 +71,30 @@ jobs:
           id=$(jq -r .Id <<<"$stack"); env=$(jq -r .EndpointId <<<"$stack")
           echo "stack $STACK = $id on endpoint $env"
 
-          registry_digest() { # anonymous HEAD on ghcr.io
-            local repo=${1#ghcr.io/} tok
-            tok=$(curl -sS "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r .token)
-            curl -sSI -H "Authorization: Bearer $tok" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json' \
-              "https://ghcr.io/v2/$repo/manifests/$TAG" | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}'
+          # Pull through Portainer's Docker API. Anonymous first (public images; a stale stored
+          # credential would break them), then with Portainer's stored registry credential
+          # (private images). The digest the pull resolved is what the containers must run.
+          pull() { # image -> last line of the pull stream
+            local img=$1 reg=${1%%/*} out rid auth
+            out=$(papi POST "/endpoints/$env/docker/images/create?fromImage=$img&tag=$TAG" 900 || true)
+            if jq -e '.error // .message' <<<"$(tail -n1 <<<"$out")" >/dev/null 2>&1; then
+              rid=$(papi GET /registries | jq -r --arg r "$reg" '[.[] | select(.URL == $r)][0].Id // empty')
+              [ -n "$rid" ] || { tail -n1 <<<"$out"; return; }
+              auth=$(printf '{"registryId":%s}' "$rid" | base64 -w0)
+              echo "anonymous pull refused, retrying with Portainer registry $rid ($reg)" >&2
+              out=$(curl -sS -m 900 -X POST -H "X-API-Key: $PORTAINER_API_KEY" -H "X-Registry-Auth: $auth" \
+                      "$P/endpoints/$env/docker/images/create?fromImage=$img&tag=$TAG" || true)
+            fi
+            printf '%s\n' "$out"
           }
 
           declare -A want
           for img in $IMAGES; do
-            want[$img]=$(registry_digest "$img")
-            [ -n "${want[$img]}" ] || fail "can't read $img:$TAG from the registry"
-            last=$(papi POST "/endpoints/$env/docker/images/create?fromImage=$img&tag=$TAG" 900 | tail -n1)
+            out=$(pull "$img")
+            last=$(tail -n1 <<<"$out")
             if jq -e '.error // .message' <<<"$last" >/dev/null 2>&1; then fail "pull $img:$TAG: $last"; fi
+            want[$img]=$(jq -r 'select(.status? // "" | startswith("Digest: ")) | .status | ltrimstr("Digest: ")' <<<"$out" 2>/dev/null | tail -n1)
+            [ -n "${want[$img]}" ] || fail "can't read the digest of $img:$TAG from the pull"
             echo "pulled $img:$TAG (${want[$img]:0:19})"
           done
 
